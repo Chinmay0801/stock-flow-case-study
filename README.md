@@ -8,14 +8,14 @@ Backend Engineering Intern Case Study submission for the StockFlow B2B Inventory
 
 ```
 stockflow-case-study/
-├── README.md                   ← This file — overview, assumptions, decisions
+├── README.md
 ├── part1_debug/
-│   ├── buggy_code.py           ← Original code with issues preserved
-│   └── fixed_code.py          ← Corrected version with full explanations
+│   ├── buggy_code.py
+│   └── fixed_code.py
 ├── part2_schema/
-│   └── schema.sql             ← Full database schema (DDL) with comments
+│   └── schema.sql
 └── part3_api/
-    └── app.py                 ← Low-stock alerts API endpoint (Flask/Python)
+    └── app.js
 ```
 
 ---
@@ -24,102 +24,116 @@ stockflow-case-study/
 
 ### Issues Found
 
-| # | Issue | Impact |
-|---|-------|--------|
-| 1 | No input validation | Raw `KeyError` crashes on missing fields |
-| 2 | No SKU uniqueness check | Duplicate SKUs inserted, violating business rules |
-| 3 | Two separate `db.session.commit()` calls | Product can exist with no inventory — broken state |
-| 4 | No try/except error handling | Server crashes expose stack traces to clients |
-| 5 | Price not validated as positive decimal | Negative prices or strings accepted |
-| 6 | `warehouse_id` stored on Product | Breaks multi-warehouse requirement |
-| 7 | Returns HTTP 200 instead of 201 | Violates REST conventions for resource creation |
-| 8 | No handling of optional fields | Crashes if optional fields are absent |
+| # | Issue                        | Impact                        |
+| - | ---------------------------- | ----------------------------- |
+| 1 | No input validation          | Raw crashes on missing fields |
+| 2 | No SKU uniqueness check      | Duplicate SKUs inserted       |
+| 3 | Two commits (no transaction) | Inconsistent data             |
+| 4 | No error handling            | Server crashes                |
+| 5 | Price not validated          | Invalid values stored         |
+| 6 | warehouse_id on Product      | Breaks multi-warehouse logic  |
+| 7 | Wrong HTTP status            | Violates REST conventions     |
+| 8 | No optional field handling   | Crashes on missing data       |
 
-### Key Fix: Single Transaction
-The most critical fix is wrapping both the product insert and inventory insert in a **single transaction** using `db.session.flush()` + one `db.session.commit()`. This ensures both records either succeed together or both fail together — no orphaned data.
+### Key Fix
 
-See `part1_debug/fixed_code.py` for the full corrected implementation.
+Used a **single transaction** so product + inventory either both succeed or fail together.
 
 ---
 
 ## Part 2: Database Schema
 
-### Tables Designed
+### Tables
 
-| Table | Purpose |
-|-------|---------|
-| `companies` | Top-level tenant |
-| `warehouses` | Belong to a company |
-| `product_types` | Defines default low-stock thresholds per category |
-| `products` | Platform-wide product catalog (SKU globally unique) |
-| `product_bundles` | Self-referencing table for bundle products |
-| `suppliers` | Supplier records |
-| `product_suppliers` | Many-to-many: products ↔ suppliers (with preferred flag) |
-| `inventory` | Junction: products ↔ warehouses, stores quantity |
-| `inventory_history` | Audit log of every stock change |
+* companies
+* warehouses
+* product_types
+* products
+* product_bundles
+* suppliers
+* product_suppliers
+* inventory
+* inventory_history
+
+---
 
 ### Key Design Decisions
-- `DECIMAL(10,2)` for all prices — never `FLOAT` for money values
-- `inventory` has a `UNIQUE(product_id, warehouse_id)` constraint — one row per product per warehouse
-- `inventory_history` has indexes on `changed_at` and `reason` for fast "recent sales" queries
-- Soft deletes (`is_active`) on companies, warehouses, products — no hard data loss
-- `product_bundles` uses a self-join with a constraint to prevent a product being a component of itself
 
-### Questions I Would Ask the Product Team
-1. What defines "recent sales activity" — last 7 days? 30 days?
-2. Is price global per product or can it vary per warehouse/company?
-3. Can bundles be nested (a bundle inside a bundle)?
-4. What triggers inventory changes — sales orders, manual adjustments, returns?
-5. Do companies share a product catalog or is it per-company?
-6. Which supplier should be suggested for reorder — preferred only, or all?
-7. Should deleted records be hard-deleted or soft-deleted?
-8. What timezone for timestamps — UTC or per-company?
+* Inventory is a **junction table** (product ↔ warehouse)
+* SKU is **globally unique**
+* Used **DECIMAL for price (not FLOAT)**
+* Added **indexes for performance**
+* Used **soft deletes (is_active)**
 
-See `part2_schema/schema.sql` for the full DDL with comments.
+---
+
+### Questions for Product Team
+
+* What defines “recent sales”? (7 vs 30 days)
+* How is threshold defined?
+* Can products have multiple suppliers?
+* Are bundles nested?
+* Is product catalog shared or per company?
 
 ---
 
 ## Part 3: API Implementation
 
 ### Endpoint
+
 ```
 GET /api/companies/{company_id}/alerts/low-stock
 ```
 
+---
+
 ### Approach
-1. Verify company exists → 404 if not
-2. Run a single SQL query joining `inventory`, `warehouses`, `products`, `product_types`, `inventory_history`
-3. Filter: quantity < threshold AND recent sales exist in last 30 days
-4. Batch-fetch suppliers for all alert products in one query (avoids N+1)
-5. Calculate `days_until_stockout = current_stock / avg_daily_sales`
-6. Return sorted by most critical (lowest stock) first
 
-### Assumptions Made
-| # | Assumption | Reasoning |
-|---|-----------|-----------|
-| A1 | "Recent sales" = sales in last 30 days | Most common business window; would confirm with team |
-| A2 | `days_until_stockout` = `current_stock / avg_daily_sales` (30-day avg) | Standard inventory formula |
-| A3 | Threshold priority: product → product_type → global default (10) | Most specific wins |
-| A4 | Preferred supplier returned; if none marked preferred, first alphabetically | Deterministic fallback |
-| A5 | One alert per product per warehouse (same product in 2 warehouses = 2 alerts) | Most actionable for operations teams |
-| A6 | Auth/authorization handled by middleware upstream | Out of scope for this endpoint |
+1. Validate company exists
+2. Fetch inventory across warehouses
+3. Filter low stock + recent sales
+4. Batch-fetch suppliers (avoid N+1 queries)
+5. Calculate days_until_stockout
+6. Return sorted alerts
 
-### Edge Cases Handled
-- Company not found → `404`
-- No warehouses → empty alerts list, `200`
-- Product has no supplier → `"supplier": null` in response
-- Avg daily sales = 0 → `"days_until_stockout": null`
-- Database failure → `500` with rollback
+---
 
-See `part3_api/app.py` for the full implementation with inline comments.
+### Key Design Choices
+
+* Used **single SQL query** for performance
+* Avoided **N+1 queries** using batch supplier fetch
+* Used **COALESCE** for threshold fallback
+* Kept logic **modular and scalable**
+
+---
+
+### Assumptions
+
+* Recent sales = last 30 days
+* Threshold priority: product → type → default
+* One alert per warehouse
+* Preferred supplier returned
+
+---
+
+### Edge Cases
+
+* Company not found → 404
+* No warehouses → empty response
+* No supplier → null
+* Zero sales → avoid division by zero
+* DB failure → 500
 
 ---
 
 ## Tech Stack
-- **Language:** Python 3.x
-- **Framework:** Flask + Flask-SQLAlchemy
-- **Database:** PostgreSQL
-- **Query style:** Raw SQL via `text()` for complex joins/aggregations (more readable and performant than ORM for this query)
+
+* **Language:** JavaScript (Node.js)
+* **Framework:** Express.js
+* **Database:** PostgreSQL
+* **Query Style:** Raw SQL (for performance & clarity)
+
+> Note: Implementation is framework-agnostic. Node.js was chosen based on familiarity with backend development.
 
 ---
 
@@ -127,14 +141,24 @@ See `part3_api/app.py` for the full implementation with inline comments.
 
 ```bash
 # Install dependencies
-pip install flask flask-sqlalchemy psycopg2-binary
+npm install express pg
 
-# Set up database (run schema.sql against a local Postgres instance)
-psql -U postgres -d stockflow -f part2_schema/schema.sql
+# Run server
+node part3_api/app.js
 
-# Run the API
-python part3_api/app.py
-
-# Test the endpoint
-curl http://localhost:5000/api/companies/1/alerts/low-stock
+# Test endpoint
+curl http://localhost:3000/api/companies/1/alerts/low-stock
 ```
+
+---
+
+## Final Notes
+
+This solution focuses on:
+
+* Data consistency (transactions)
+* Scalability (indexes, joins)
+* Clean API design
+* Real-world business constraints
+
+The goal was not just correctness, but building a system that can scale and handle incomplete requirements effectively.
